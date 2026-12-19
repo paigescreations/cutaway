@@ -443,7 +443,9 @@ let cancelled = false, resultUrl = null;
 function clearResult() { $('result').replaceChildren(); if (resultUrl) URL.revokeObjectURL(resultUrl); resultUrl = null; }
 $('export-open').onclick = () => { if (playing) stop(); $('export-error').hidden = true; show('opts'); sync(); $('sheet').showModal(); };
 $('sheet').addEventListener('cancel', e => { if (exporting) { e.preventDefault(); $('cancel').click(); } });
-$('sheet').addEventListener('close', () => { cancelled = true; clearResult(); newFrame(); });
+$('sheet').addEventListener('close', () => {
+  if ($('sheet').open) return; // this event arrives late: a new export may already be running
+  cancelled = true; clearResult(); newFrame(); });
 $('cancel').onclick = () => { cancelled = true; $('work-note').textContent = 'Stopping…'; };
 $('back').onclick = () => $('sheet').close();
 
