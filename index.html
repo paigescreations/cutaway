@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cutaway</title>
+<meta name="description" content="Turn videos into GIFs and short MP4s, with the background cut out. Everything stays on your device.">
+<meta name="theme-color" content="#0d211d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Cutaway</h1>
+  <div class="head-actions">
+    <label class="btn quiet" for="file" id="another" hidden>Open</label>
+    <button class="btn primary" id="export-open" hidden>Export</button>
+  </div>
+</header>
+<input type="file" id="file" accept="video/*,.mp4,.mov,.webm,.mkv" class="sr" aria-label="Choose a video">
+
+<main id="welcome">
+  <div class="welcome-in">
+    <p class="lede">Cut a video down to the good part.</p>
+    <p>Make a GIF or a shorter MP4, and take out as much of the background as you like. Your videos stay on this device.</p>
+    <label class="btn primary big" for="file">Choose a video</label>
+    <p class="err" id="open-error" role="alert" hidden></p>
+  </div>
+</main>
+
+<main id="editor" hidden>
+  <section class="stage" id="stage" aria-label="Preview">
+    <canvas id="view"></canvas>
+    <div id="cropbox" hidden><i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i></div>
+    <p id="status" role="status" hidden></p>
+  </section>
+
+  <section class="timeline" aria-label="Timeline">
+    <button id="play" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="play-icon" d="M7 4l13 8-13 8z"/></svg></button>
+    <div id="strip">
+      <canvas id="thumbs" width="900" height="96"></canvas>
+      <div class="shade" id="shade-l"></div><div class="shade" id="shade-r"></div>
+      <div id="range"></div>
+      <div class="handle" id="h-start" role="slider" tabindex="0" aria-label="Clip start"></div>
+      <div class="handle" id="h-end" role="slider" tabindex="0" aria-label="Clip end"></div>
+      <div id="head"></div>
+    </div>
+  </section>
+
+  <section class="panels">
+    <div class="panel" data-panel="trim">
+      <div class="times">
+        <div><span class="lab">Start</span><div class="nudge"><button data-nudge="start,-0.1" aria-label="Start earlier">−</button><output id="t-start"></output><button data-nudge="start,0.1" aria-label="Start later">+</button></div><button class="link" data-here="start">Use this frame</button></div>
+        <div><span class="lab">End</span><div class="nudge"><button data-nudge="end,-0.1" aria-label="End earlier">−</button><output id="t-end"></output><button data-nudge="end,0.1" aria-label="End later">+</button></div><button class="link" data-here="end">Use this frame</button></div>
+      </div>
+      <div class="row"><span class="lab">Speed</span><div class="seg" id="speed"><button data-v="0.5">½×</button><button data-v="1">1×</button><button data-v="1.5">1.5×</button><button data-v="2">2×</button><button data-v="4">4×</button></div></div>
+      <p class="note">Finished clip: <b id="t-len"></b></p>
+    </div>
+
+    <div class="panel" data-panel="crop" hidden>
+      <div class="row"><span class="lab">Shape</span><div class="seg" id="ratio"><button data-v="full">Full</button><button data-v="free">Free</button><button data-v="1:1">1:1</button><button data-v="4:5">4:5</button><button data-v="9:16">9:16</button><button data-v="16:9">16:9</button></div></div>
+      <p class="note">Drag the box to move it, or a corner to resize it.</p>
+    </div>
+
+    <div class="panel" data-panel="bg" hidden>
+      <div class="row"><span class="lab">Keep</span><div class="seg" id="mode"><button data-v="none">All</button><button data-v="people">People</button><button data-v="object">Main object</button><button data-v="color">Not a colour</button></div></div>
+      <p class="note" id="mode-note"></p>
+      <div id="bg-controls">
+        <label class="slide"><span>Amount cut</span><input type="range" id="amount" min="0" max="100" value="100"><output></output></label>
+        <label class="slide" data-for="color"><span>Colour range</span><input type="range" id="tol" min="2" max="100" value="30"><output></output></label>
+        <label class="slide" data-for="ai"><span>Edge</span><input type="range" id="edge" min="-100" max="100" value="0"><output></output></label>
+        <label class="slide" data-for="any"><span>Softness</span><input type="range" id="soft" min="0" max="100" value="0"><output></output></label>
+        <div class="row"><span class="lab">Behind it</span><div class="seg" id="fill"><button data-v="clear">Clear</button><button data-v="color">Colour</button><button data-v="blur">Blur</button><button data-v="photo">Photo</button></div><input type="color" id="fill-color" value="#f4efe6" aria-label="Background colour" hidden></div>
+        <input type="file" id="photo" accept="image/*" class="sr" tabindex="-1" aria-label="Background photo">
+      </div>
+    </div>
+
+    <div class="panel" data-panel="brush" hidden>
+      <div class="row"><div class="seg" id="brush"><button data-v="erase">Erase</button><button data-v="keep">Bring back</button></div><div class="pair"><button class="link" id="undo">Undo</button><button class="link" id="clear">Clear all</button></div></div>
+      <label class="slide"><span>Brush size</span><input type="range" id="size" min="1" max="40" value="10"><output></output></label>
+      <div class="row"><span class="lab">Applies to</span><div class="seg" id="reach"><button data-v="all">Whole clip</button><button data-v="on">From here on</button></div></div>
+      <p class="note">Brush marks stay in one place and don't follow movement. Removed parts look faded here.</p>
+    </div>
+  </section>
+
+  <nav id="tabs" aria-label="Tools">
+    <button data-v="trim">Trim</button><button data-v="crop">Crop</button><button data-v="bg">Background</button><button data-v="brush">Brush</button>
+  </nav>
+</main>
+
+<dialog id="sheet" aria-label="Export">
+  <form method="dialog" id="opts">
+    <h2>Export</h2>
+    <div class="row"><span class="lab">Make a</span><div class="seg" id="format"><button type="button" data-v="gif">GIF</button><button type="button" data-v="mp4">MP4</button></div></div>
+    <div class="row"><span class="lab">Size</span><div class="seg" id="gif-size"><button type="button" data-v="320">Small</button><button type="button" data-v="480">Medium</button><button type="button" data-v="720">Large</button></div><div class="seg" id="mp4-size"><button type="button" data-v="854">480p</button><button type="button" data-v="1280">720p</button><button type="button" data-v="1920">1080p</button></div></div>
+    <div class="row" id="fps-row"><span class="lab">Motion</span><div class="seg" id="fps"><button type="button" data-v="10">Light</button><button type="button" data-v="15">Normal</button><button type="button" data-v="25">Smooth</button></div></div>
+    <div class="row" id="matte-row"><span class="lab">MP4s can't be see-through. Fill clear areas with</span><input type="color" id="matte-color" value="#ffffff" aria-label="Fill colour"></div>
+    <label class="check" id="sound-row"><input type="checkbox" id="sound" checked> Keep the sound</label>
+    <p class="note" id="plan"></p>
+    <div class="foot"><button class="btn quiet" value="cancel">Back</button><button type="button" class="btn primary" id="go">Make it</button></div>
+  </form>
+  <div id="working" hidden>
+    <h2 id="work-title">Making it</h2>
+    <progress id="bar" max="1" value="0" aria-label="Progress"></progress>
+    <p class="note" id="work-note"></p>
+    <div class="foot"><button class="btn quiet" id="cancel">Cancel</button></div>
+  </div>
+  <div id="done" hidden>
+    <h2>Ready</h2>
+    <div id="result"></div>
+    <p class="note" id="done-note"></p>
+    <div class="foot"><button class="btn quiet" id="back">Keep editing</button><button class="btn quiet" id="share" hidden>Share</button><a class="btn primary" id="save">Save</a></div>
+  </div>
+  <p class="err" id="export-error" role="alert" hidden></p>
+</dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>
