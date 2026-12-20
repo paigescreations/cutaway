@@ -1,22 +1,23 @@
 import { Input, ALL_FORMATS, BlobSource, CanvasSink, AudioBufferSink, Output, Mp4OutputFormat, BufferTarget,
   CanvasSource, AudioBufferSource, Quality, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec } from './vendor/mediabunny.min.mjs';
+import { pyramid, trackMark, moveAt, move } from './track.js';
 import { GIFEncoder, quantize, applyPalette } from './vendor/gifenc.esm.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const PREVIEW = 720;      // longest side of the preview, in pixels
-const AI_SIZE = 640;      // longest side the people model sees
+const PREVIEW = 1024;     // longest side of the preview, in pixels
+const AI_SIZE = 1024;     // the cutout tools want at least this much detail
 const KEY_SIZE = 960;     // longest side for colour matching
 
 const fresh = () => ({
   start: 0, end: 0, speed: 1, crop: { x: 0, y: 0, w: 1, h: 1 }, ratio: 'full',
-  mode: 'none', amount: 1, edge: 0, soft: 0, key: null, tol: .3,
+  mode: 'none', best: false, amount: 1, edge: 0, soft: 0, key: null, tol: .3,
   fill: 'clear', fillColor: '#f4efe6', photo: null, strokes: [],
 });
 let S = fresh();
 let file = null, url = null, dur = 0, vw = 0, vh = 0, tab = 'trim', exporting = false;
 let cur = null;           // what the preview shows: { frame, alpha, keep, t }
-const brush = { mode: 'erase', size: 10, reach: 'all' };
+const brush = { mode: 'erase', size: 10, reach: 'follow' };
 const out = { format: 'gif', gif: 480, mp4: 1280, fps: 15 };
 
 const video = document.createElement('video');
@@ -59,11 +60,11 @@ function getWorker() {
   worker.onerror = e => { e.preventDefault?.(); dropWorker('worker'); };
   return worker;
 }
-async function askAI(frame, name, reset) {
+async function askAI(frame, name, reset, best, quick) {
   const w = getWorker(), bitmap = await createImageBitmap(frame), id = ++jobId;
   return new Promise((resolve, reject) => {
     jobs.set(id, { resolve, reject });
-    w.postMessage({ id, name, reset, bitmap, long: AI_SIZE }, [bitmap]);
+    w.postMessage({ id, name, reset, best, quick, bitmap }, [bitmap]);
   });
 }
 const aiTrouble = e => e.message === 'download'
@@ -86,9 +87,9 @@ function colorAlpha(frame, s) {
   }
   return { a, w, h };
 }
-async function findAlpha(frame, s, reset) {
+async function findAlpha(frame, s, reset, quick = false) {
   if (s.mode === 'none' || (s.mode === 'color' && !s.key)) return null;
-  return s.mode === 'color' ? colorAlpha(frame, s) : askAI(frame, s.mode, reset);
+  return s.mode === 'color' ? colorAlpha(frame, s) : askAI(frame, s.mode, reset, s.best, quick);
 }
 function boxBlur(src, w, h, r) {
   if (r < 1) return src;
@@ -122,6 +123,59 @@ function keepCanvas(alpha, s) {
   return c;
 }
 
+/* ---------- brush marks that follow movement ---------- */
+// Where a mark sits at time t, or null when it doesn't apply.
+function placed(k, t) {
+  if (!k.follow) return t >= k.from - .001 ? k : null;
+  if (!k.track) return k;
+  const m = moveAt(k.track, t); if (!m) return null;
+  const { w, h } = k.track;
+  return { ...k, size: k.size * Math.hypot(m[0], m[1]), pts: k.pts.map(([x, y]) => { const p = move(m, x * w, y * h); return [p[0] / w, p[1] / h]; }) };
+}
+let greys = null, greyJob = null; // small grey copies of the clip's frames
+async function getGreys(note) {
+  const key = [openId, S.start, S.end].join();
+  if (greys?.key === key) return greys.frames;
+  if (greyJob?.key === key) return greyJob.done;
+  const { start, end } = S, trk = track, me = file;
+  const done = (async () => {
+    const k = 360 / Math.max(vw, vh), w = Math.round(vw * k), h = Math.round(vh * k), len = end - start, fps = clamp(500 / len, 4, 15), n = Math.max(2, Math.ceil(len * fps) + 1);
+    const first = await trk.getFirstTimestamp(), times = Array.from({ length: n }, (_, i) => Math.max(first, start + len * i / (n - 1)));
+    const c = canvasOf(w, h), x = c.getContext('2d', { willReadFrequently: true }), frames = [];
+    let i = 0;
+    for await (const g of new CanvasSink(trk, { width: w, height: h, fit: 'fill', poolSize: 1 }).canvasesAtTimestamps(times)) {
+      if (me !== file) return [];
+      if (g) { x.drawImage(g.canvas, 0, 0); frames.push({ t: times[i], pic: pyramid(x.getImageData(0, 0, w, h).data, w, h) }); }
+      if (++i % 5 === 0) { note(`Reading the movement: ${Math.round(i / n * 100)}%`); await breathe(); }
+    }
+    greys = { key, frames };
+    return frames;
+  })().finally(() => { greyJob = null; });
+  greyJob = { key, done };
+  return done;
+}
+const covers = k => k.track && k.track.from <= S.start + .001 && k.track.to >= S.end - .001;
+let chasing = null;
+// Works out the path of every mark that needs one. Safe to call at any time.
+function chase(note = sayAI) {
+  return chasing = (chasing || Promise.resolve()).then(async () => {
+    const todo = S.strokes.filter(k => k.follow && !covers(k)); if (!todo.length) return;
+    const me = file, from = S.start, to = S.end;
+    note('Following your brush mark…');
+    try {
+      const frames = await getGreys(note);
+      for (const k of todo) {
+        if (me !== file || !frames.length) return;
+        if (!S.strokes.includes(k)) continue;
+        const { w, h } = frames[0].pic[0], thin = Math.max(1, Math.ceil(k.pts.length / 60));
+        const pts = k.pts.filter((_, i) => i % thin === 0 || i === k.pts.length - 1).map(([x, y]) => [x * w, y * h]);
+        k.track = { ...await trackMark(frames, k.at, { pts, size: k.size * w }, breathe), from, to };
+      }
+    } catch (e) { console.warn('following', e); for (const k of todo) { k.follow = false; k.from = -1; } say("That mark couldn't follow the movement, so it will stay put."); }
+    note(''); draw();
+  });
+}
+
 /* ---------- putting a frame together ---------- */
 const scratch = { mask: canvasOf(1, 1), mix: canvasOf(1, 1), tiny: canvasOf(1, 1) };
 function drawCover(x, img, w, h) {
@@ -129,9 +183,9 @@ function drawCover(x, img, w, h) {
   x.drawImage(img, (w - img.width * k) / 2, (h - img.height * k) / 2, img.width * k, img.height * k);
 }
 function compose(x, w, h, { frame, keep, t }, s, { ghost = false, matte = null } = {}) {
-  x.globalCompositeOperation = 'copy'; x.globalAlpha = 1;
+  x.globalCompositeOperation = 'copy'; x.globalAlpha = 1; x.imageSmoothingQuality = 'high';
   x.drawImage(frame, 0, 0, w, h);
-  const strokes = s.strokes.filter(k => t >= k.from - .001);
+  const strokes = s.strokes.map(k => placed(k, t)).filter(Boolean);
   if ((keep || strokes.length) && s.amount > 0) {
     const m = scratch.mask, mw = Math.min(w, 1280), mh = Math.max(1, Math.round(mw * h / w));
     m.width = mw; m.height = mh;                                  // also clears it
@@ -179,27 +233,29 @@ function grab() {
   f.getContext('2d', { willReadFrequently: S.mode === 'color' }).drawImage(video, c.x * vw, c.y * vh, cw, ch, 0, 0, f.width, f.height);
   return f;
 }
-let busy = false, again = false, aiFailed = false;
+let busy = false, again = false, aiFailed = false, turn = 0; // turn goes up with each new video, so old work is dropped
 async function newFrame(reset = true) {
   if (!file || exporting || video.readyState < 2) return;
   if (busy) { again = true; return; }
   busy = true;
+  const mine = turn;
   try {
     do {
       again = false;
-      const frame = grab(), t = video.currentTime, crop = tab === 'crop', mode = S.mode, me = file, ai = isAI(mode);
+      const frame = grab(), t = video.currentTime, crop = tab === 'crop', mode = S.mode, ai = isAI(mode);
       let alpha = null;
       if (!crop && !(aiFailed && ai)) {
         const slow = ai && setTimeout(() => sayAI(mode === 'object' ? 'Finding the object…' : 'Cutting out…'), 350);
-        try { alpha = await findAlpha(frame, S, reset || video.paused); if (ai) sayAI(''); }
-        catch (e) { if (!exporting && me === file) { aiFailed = true; say(aiTrouble(e)); } }
+        try { alpha = await findAlpha(frame, S, reset || video.paused, playing); if (ai && mine === turn) sayAI(''); }
+        catch (e) { if (!exporting && mine === turn) { aiFailed = true; say(aiTrouble(e)); } }
         finally { clearTimeout(slow); }
       }
-      if (me !== file || mode !== S.mode || crop !== (tab === 'crop')) { again = true; continue; }
+      if (mine !== turn) return;
+      if (mode !== S.mode || crop !== (tab === 'crop')) { again = true; continue; }
       cur = { frame, t, alpha, keep: alpha && keepCanvas(alpha, S) };
       draw();
     } while (again && !exporting);
-  } finally { busy = false; }
+  } finally { if (mine === turn) busy = false; }
 }
 function redoMask() { if (cur?.alpha) cur.keep = keepCanvas(cur.alpha, S); draw(); }
 function draw() {
@@ -224,7 +280,7 @@ new ResizeObserver(layout).observe($('stage'));
 /* ---------- playing and the timeline ---------- */
 let playing = false;
 const icon = on => { $('play-icon').setAttribute('d', on ? 'M6 4h4v16H6zM14 4h4v16h-4z' : 'M7 4l13 8-13 8z'); $('play').setAttribute('aria-label', on ? 'Pause' : 'Play'); };
-function stop() { playing = false; video.pause(); icon(false); }
+function stop() { const was = playing; playing = false; video.pause(); icon(false); if (was && S.mode === 'people') newFrame(); } // now at full quality
 async function play() {
   if (playing) return stop();
   playing = true; icon(true);
@@ -286,7 +342,7 @@ function seg(id, get, set) {
   el.addEventListener('click', e => { const b = e.target.closest('button'); if (b) { set(b.dataset.v); paintAll(); } });
   paints.push(() => el.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === String(get()))));
 }
-seg('tabs', () => tab, v => { const was = tab; tab = v; if ((was === 'crop') !== (v === 'crop')) newFrame(); else draw(); });
+seg('tabs', () => tab, v => { const was = tab; tab = v; if (v === 'brush') chase(); if ((was === 'crop') !== (v === 'crop')) newFrame(); else draw(); });
 seg('speed', () => S.speed, v => { S.speed = +v; video.playbackRate = S.speed; marks(); });
 seg('ratio', () => S.ratio, v => {
   S.ratio = v;
@@ -299,6 +355,7 @@ seg('ratio', () => S.ratio, v => {
   layout();
 });
 seg('mode', () => S.mode, v => { S.mode = v; aiFailed = false; say(''); newFrame(); });
+seg('quality', () => S.best ? 'best' : 'fast', v => { S.best = v === 'best'; aiFailed = false; say(''); newFrame(); });
 seg('fill', () => S.fill, v => { if (v === 'photo') { $('photo').value = ''; $('photo').click(); if (!S.photo) return; } S.fill = v; draw(); });
 seg('brush', () => brush.mode, v => { brush.mode = v; });
 seg('reach', () => brush.reach, v => { brush.reach = v; });
@@ -309,16 +366,21 @@ seg('fps', () => out.fps, v => { out.fps = +v; });
 
 const NOTES = {
   none: 'Pick what to keep and the rest goes. You can also erase by hand in Brush.',
-  people: "Cuts out everyone in the shot. If dresses or props fade, try Main object. Erase anyone you don't want with Brush.",
+  people: "Cuts out everyone in the shot. Best is for dark or crowded scenes: it takes about six times longer, with a 179 MB download the first time.",
   object: 'Finds whatever stands out most: a bride, a painting, a pet. Cleaner edges but much slower, with a 179 MB download the first time.',
   color: 'Tap the colour you want gone in the picture.',
+};
+const REACH = {
+  follow: 'Paint over something and the mark follows it. If it leaves the picture, the mark goes too.',
+  all: 'The mark stays in this spot for the whole clip.',
+  on: 'The mark stays in this spot, starting from this moment.',
 };
 const cutting = s => s.amount > 0 && (s.strokes.length > 0 || isAI(s.mode) || (s.mode === 'color' && !!s.key));
 function sync() {
   document.querySelectorAll('[data-panel]').forEach(p => p.hidden = p.dataset.panel !== tab);
-  $('mode-note').textContent = NOTES[S.mode];
+  $('mode-note').textContent = NOTES[S.mode]; $('brush-note').textContent = REACH[brush.reach];
   $('bg-controls').hidden = S.mode === 'none' && !S.strokes.length;
-  const kinds = S.mode === 'none' ? [] : ['any', S.mode === 'color' ? 'color' : 'ai'];
+  const kinds = S.mode === 'none' ? [] : ['any', S.mode === 'color' ? 'color' : 'ai', S.mode];
   document.querySelectorAll('[data-for]').forEach(e => e.hidden = !kinds.includes(e.dataset.for));
   $('fill-color').hidden = S.fill !== 'color';
   $('undo').disabled = $('clear').disabled = !S.strokes.length;
@@ -361,10 +423,10 @@ view.addEventListener('pointerdown', e => {
     if (playing) stop();
     view.setPointerCapture(e.pointerId);
     const pt = ev => { const [a, b] = at(ev); return [S.crop.x + a * S.crop.w, S.crop.y + b * S.crop.h]; };
-    const k = { mode: brush.mode, size: brush.size / 100 * S.crop.w, from: brush.reach === 'all' ? -1 : cur.t, pts: [pt(e)] };
+    const k = { mode: brush.mode, size: brush.size / 100 * S.crop.w, from: brush.reach === 'on' ? cur.t : -1, follow: brush.reach === 'follow', at: cur.t, pts: [pt(e)] };
     S.strokes.push(k); draw(); sync();
     view.onpointermove = ev => { k.pts.push(pt(ev)); draw(); };
-    view.onpointerup = view.onpointercancel = () => { view.onpointermove = null; };
+    view.onpointerup = view.onpointercancel = () => { view.onpointermove = view.onpointerup = view.onpointercancel = null; chase(); };
   }
 });
 $('cropbox').addEventListener('pointerdown', e => {
@@ -406,7 +468,7 @@ async function open(f) {
   if (id !== openId) return;
   if (!ok) { URL.revokeObjectURL(u); if (old) video.src = old; return bad("This browser can't play that video. Try saving it as MP4 (H.264) first."); }
   input?.dispose(); if (old) URL.revokeObjectURL(old);
-  input = inp; track = trk; url = u; file = f; cur = null; aiFailed = false;
+  input = inp; track = trk; url = u; file = f; cur = null; aiFailed = false; greys = null; turn++; busy = again = false;
   dur = Number.isFinite(video.duration) ? video.duration : await inp.computeDuration([trk]);
   vw = video.videoWidth; vh = video.videoHeight;
   S = fresh(); S.end = dur; tab = 'trim'; say('');
@@ -495,6 +557,7 @@ function gifWriter(w, h, fps, see, dither) {
 }
 
 $('go').onclick = async () => {
+  if (exporting) return;
   const s = { ...S, strokes: S.strokes.slice() }, { gif, w, h, secs } = plan(), cut = cutting(s), see = gif && cut && s.fill === 'clear';
   let wake = null, output = null;
   exporting = true; cancelled = false;
@@ -502,6 +565,8 @@ $('go').onclick = async () => {
   $('work-note').textContent = 'Keep this screen open.'; show('working');
   onLoadProgress = m => { $('work-note').textContent = m; };
   try {
+    await chase(m => { if (m) $('work-note').textContent = m; });
+    if (cancelled) throw new Error('cancelled');
     wake = await navigator.wakeLock?.request('screen').catch(() => null);
     const native = (await track.computePacketStats(120)).averagePacketRate || 30;
     const fps = gif ? out.fps : clamp(Math.round(native * Math.min(1, s.speed) * 100) / 100, 8, 30);
@@ -509,7 +574,9 @@ $('go').onclick = async () => {
     const times = Array.from({ length: count }, (_, i) => Math.max(firstT, s.start + i / fps * s.speed));
     const fw = await track.getDisplayWidth(), fh = await track.getDisplayHeight(), c = s.crop;
     const crop = { left: Math.round(c.x * fw), top: Math.round(c.y * fh), width: Math.max(2, Math.round(c.w * fw)), height: Math.max(2, Math.round(c.h * fh)) };
-    const sink = new CanvasSink(track, { width: w, height: h, fit: 'fill', crop, poolSize: 2 });
+    // the cutout tools see the full-quality picture, even when the GIF is small
+    const up = isAI(s.mode) ? Math.max(1, Math.min(AI_SIZE, Math.max(crop.width, crop.height)) / Math.max(w, h)) : 1;
+    const sink = new CanvasSink(track, { width: Math.round(w * up), height: Math.round(h * up), fit: 'fill', crop, poolSize: 2 });
     const board = canvasOf(w, h), bx = board.getContext('2d', { willReadFrequently: gif });
     let writer, vsrc, asrc, sound = null, sent = 0, lostSound = false;
     if (gif) writer = gifWriter(w, h, fps, see, s.amount < 1);

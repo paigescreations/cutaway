@@ -22,7 +22,7 @@ self.addEventListener('fetch', e => {
       if (hit) return isolate(hit);
     }
     try {
-      const res = await fetch(e.request);
+      const res = await fetch(e.request, BIG.test(u.pathname) ? {} : { cache: 'no-cache' }); // always check for an update
       if (res.status === 200) {
         const copy = res.clone();
         e.waitUntil(cache.put(key, copy).catch(() => {}));

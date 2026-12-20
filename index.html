@@ -69,6 +69,7 @@
       <p class="note" id="mode-note"></p>
       <div id="bg-controls">
         <label class="slide"><span>Amount cut</span><input type="range" id="amount" min="0" max="100" value="100"><output></output></label>
+        <div class="row" data-for="people"><span class="lab">Quality</span><div class="seg" id="quality"><button data-v="fast">Good</button><button data-v="best">Best, slow</button></div></div>
         <label class="slide" data-for="color"><span>Colour range</span><input type="range" id="tol" min="2" max="100" value="30"><output></output></label>
         <label class="slide" data-for="ai"><span>Edge</span><input type="range" id="edge" min="-100" max="100" value="0"><output></output></label>
         <label class="slide" data-for="any"><span>Softness</span><input type="range" id="soft" min="0" max="100" value="0"><output></output></label>
@@ -80,8 +81,8 @@
     <div class="panel" data-panel="brush" hidden>
       <div class="row"><div class="seg" id="brush"><button data-v="erase">Erase</button><button data-v="keep">Bring back</button></div><div class="pair"><button class="link" id="undo">Undo</button><button class="link" id="clear">Clear all</button></div></div>
       <label class="slide"><span>Brush size</span><input type="range" id="size" min="1" max="40" value="10"><output></output></label>
-      <div class="row"><span class="lab">Applies to</span><div class="seg" id="reach"><button data-v="all">Whole clip</button><button data-v="on">From here on</button></div></div>
-      <p class="note">Brush marks stay in one place and don't follow movement. Removed parts look faded here.</p>
+      <div class="row"><span class="lab">Marks</span><div class="seg" id="reach"><button data-v="follow">Follow it</button><button data-v="all">Stay put</button><button data-v="on">Stay, from here</button></div></div>
+      <p class="note" id="brush-note"></p>
     </div>
   </section>
 

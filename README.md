@@ -2,7 +2,7 @@
 
 Turn videos into GIFs and short MP4s, and cut out as much of the background as you like. It runs entirely in the browser, so videos never leave the device.
 
-There is no build step. The page is `index.html`, `style.css`, `app.js` and `matte-worker.js` (the cutout AI).
+There is no build step. The page is `index.html`, `style.css`, `app.js`, `matte-worker.js` (the cutout AI) and `track.js` (makes brush marks follow movement).
 
 ## Other people's work in here
 
